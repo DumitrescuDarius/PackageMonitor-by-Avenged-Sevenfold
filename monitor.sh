@@ -1,86 +1,83 @@
-LOG_FILE="/var/log/dpkg.log"
 DATA_DIR="./data"
 
-INSTALLED_DB="$DATA_DIR/installed.db"
-CHECKPOINT="$DATA_DIR/checkpoint"
-
-if [[ ! -f "$CHECKPOINT" ]]; then
-    echo "Database not initialized. Run init.sh first."
-    exit 1
+if [[ "$DATA_DIR" ]]; then 
+    echo "Removing current database..."
+    rm -rf "$DATA_DIR/"
 fi
+
+mkdir -p "$DATA_DIR/packages"
+mkdir -p "$DATA_DIR/dates"
+touch "$DATA_DIR/installed.db"
+touch "$DATA_DIR/removed.db"
+
+printf '%s\t%s\t%s\n' "name" "version" "date" \
+        >> "$DATA_DIR/installed.db"
+
+printf '%s\t%s\t%s\n' "name" "date" \
+        >> "$DATA_DIR/removed.db"
+
+echo "Initializing package database..."
 
 declare -A packages
 declare -A dates
 
-while IFS=$'\t' read -r package version date; do
-    packages["$package"]="$version"
-    dates["$package"]="$date"
-done < "$INSTALLED_DB"
+LOG_FILES=(/var/log/dpkg.log*)
+CHECKPOINT=0
 
-OFFSET=$(cat "$CHECKPOINT")
-CURRENT_SIZE=$(wc -c < "$LOG_FILE")
+for ((i=${#LOG_FILES[@]}-1; i>=0; i--)); do
+    LOG_FILE=${LOG_FILES[i]}
+    echo "Checked $LOG_FILE"
+    while read -r date time action field4 field5 field6; do
+        PACKAGE=""
+        VERSION=""
 
-if (( CURRENT_SIZE < OFFSET )); then
-    echo "Log rotation detected. Reinitialization required."
-    ./init.sh
-    exit 0
-fi
+        if [[ "$action" == "install" ]]; then
+            PACKAGE="$field4"
+            VERSION="$field5"
+            packages["$field4"]="$field6"
+            dates["$field4"]="$date"
 
-tail -c +$((OFFSET + 1)) "$LOG_FILE" |
-while read -r date time action field4 field5 field6; do
+        elif [[ "$action" == "upgrade" ]]; then
+            PACKAGE="$field4"
+            VERSION="$field5"
+            packages["$field4"]="$field6"
 
-    package=""
-    version=""
+        elif [[ "$action" == "status" && "$field4" == "installed" ]]; then
+            PACKAGE="$field5"
+            VERSION="$field6"
+            packages["$field5"]="$field6"
 
-    if [[ "$action" == "install" ]]; then
-        package="$field4"
-        version="$field6"
+        elif [[ "$action" == "remove" || "$action" == "purge" ]]; then
+            PACKAGE="$field4"
+            VERSION="$field5"
+            unset 'packages[$PACKAGE]'
+            unset 'dates[$PACKAGE]'
+            printf '%s\t%s\t%s\n' "$PACKAGE" "$date" \
+                >> "$DATA_DIR/removed.db"
+        fi
 
-        packages["$package"]="$version"
-        dates["$package"]="$date"
+        [[ -z "$PACKAGE" ]] && continue
 
-    elif [[ "$action" == "upgrade" ]]; then
-        package="$field4"
-        version="$field6"
+        if [[ ! -f "$DATA_DIR"/packages/"$PACKAGE".log ]]; then
+            touch "$DATA_DIR"/packages/"$PACKAGE".log
+        fi
+        printf '%s\t%s\t%s\t%s\n' "$date" "$time" "$action" "$VERSION" \
+            >> "$DATA_DIR"/packages/"$PACKAGE".log
 
-        packages["$package"]="$version"
+        if [[ ! -f "$DATA_DIR"/dates/"$date" ]]; then
+            touch "$DATA_DIR"/dates/"$date".log
+        fi
+        printf '%s\t%s\t%s\n' "$time" "$action" "$VERSION" \
+            >> "$DATA_DIR"/dates/"$date".log
 
-    elif [[ "$action" == "status" && "$field4" == "installed" ]]; then
-        package="$field5"
-        version="$field6"
-
-        packages["$package"]="$version"
-
-    elif [[ "$action" == "remove" || "$action" == "purge" ]]; then
-        package="$field4"
-
-        unset 'packages[$package]'
-        unset 'dates[$package]'
-
-    else
-        continue
-    fi
-
-    mkdir -p "$DATA_DIR/packages/$package"
-
-    echo "$date $time $action $version" \
-        >> "$DATA_DIR/packages/$package/history.log"
-
-    echo "$date $time $package $action $version" \
-        >> "$DATA_DIR/dates/$date.log"
-
-    echo "Detected: $action $package"
-
-    : > "$INSTALLED_DB"
-
-    for pkg in "${!packages[@]}"; do
-        printf '%s\t%s\t%s\n' \
-            "$pkg" \
-            "${packages[$pkg]}" \
-            "${dates[$pkg]}" >> "$INSTALLED_DB"
-    done
-
+    done < "$LOG_FILE"
+    CHECKPOINT=$(($CHECKPOINT + $(wc -c < "$LOG_FILE")))
 done
 
-wc -c < "$LOG_FILE" > "$CHECKPOINT"
+echo "$CHECKPOINT" > "$DATA_DIR/checkpoint"
 
+for package in "${!packages[@]}"; do
+    echo -e "$package\t${packages[$package]}\t${dates[$package]}" >> "$DATA_DIR/installed.db"
+done
+
+echo "Initialization complete!"
